@@ -47,8 +47,11 @@ input.pdf (Tagged: yes)
   [2] outline_struct.py ──────────── dotted-path map of the tree + text
   [3] pdftocairo pages + extract_figure_images.py ── see layout and each figure
   [4] write plans/<doc>.json ──────── retag / reorder / artifact / alt / tables
-  [5] fix_tagged_pdf.py plan in out ─ applies plan + always-on fixes
-  [6] verapdf + verify_remediation.py ─ PASS, renders unchanged, 0 orphaned MCIDs
+  [5] fix_tagged_pdf.py plan in out ─ applies plan + always-on fixes (incl. bookmarks)
+  [6] verapdf + verify_remediation.py ─ PASS, renders unchanged, 0 orphaned MCIDs,
+                                        scanner + Acrobat-checker emulations pass
+  [7] render_reading_order.py ─────── look at every page: numbered boxes in
+                                        screen-reader order; fix the plan, repeat
 ```
 
 The plan format, a decision guide for headings, reading order and figures, and the usual InDesign export problems are all in [references/tagged-pdf-plans.md](references/tagged-pdf-plans.md). There's an annotated example in `scripts/tagged_pdf_plan.example.json`.
@@ -79,9 +82,14 @@ original.pdf
     ▼ *_a11y.pdf (with alts)
 [7] fix_shared_form_xobjects.py ─── optional, for Form-XObject MCID failures
     │
+    ▼ *_a11y.pdf
+[8] add_bookmarks.py + normalize_struct_order.py ── bookmarks, Tabs on every page,
+    │                                                 scanner-safe tag names/order
     ▼ *_a11y.pdf (final)
-[8] verapdf --flavour ua1 ────────── verify PASS
-    + verify_remediation.py ──────── renders unchanged, no orphaned content
+[9] verapdf --flavour ua1 ────────── verify PASS
+    + verify_remediation.py ──────── renders unchanged, no orphaned content,
+    │                                 scanner + Acrobat-checker emulations
+    + render_reading_order.py ────── review reading order on every page
 ```
 
 A single mid-sized PDF goes through this in about 2 minutes of wall-clock time. Four reports in parallel: 5–10 minutes. The scripts live in `scripts/` next to this file.
@@ -95,14 +103,18 @@ All of these are in `scripts/`, and each one documents its usage in its docstrin
 | `install_verapdf_headless.py` | both | Install veraPDF without Docker or a GUI |
 | `outline_struct.py` | both (mainly B) | Print the structure tree as dotted paths with tag, role-map target, page, Alt and text |
 | `extract_figure_images.py` | both | One PNG per `/Figure`: raw image, or a removal-diff crop for vector/masked art |
-| `fix_tagged_pdf.py` | B | Apply a JSON repair plan, plus always-on fixes (metadata, links, artifacts, CIDSet, Tabs) |
+| `fix_tagged_pdf.py` | B | Apply a JSON repair plan, plus always-on fixes (metadata, links, artifacts, CIDSet, Tabs on every page, bookmarks from headings) |
+| `render_reading_order.py` | both | Draw numbered boxes on each page in structure (screen-reader) order, plus T1, T2… for links in tab order. The way to review reading order by eye, like Acrobat's Reading Order panel |
+| `apply_review.py` | B | Apply the review sheet's exported JSON to the plan (decorative → `artifact`, changes → `alt` / `actual_text`) |
+| `review_alt_text.py` | both | Build an HTML contact sheet for human review: every figure beside its alt text, every ActualText rewrite, every element marked decorative. Includes OK, Change and Decorative buttons and an "Export notes" JSON to apply to the plan |
+| `add_bookmarks.py` | both (A: run it) | Build the bookmark outline from H1/H2 headings. Built into `fix_tagged_pdf.py`; run it directly on Path A output |
 | `tagged_pdf_plan.example.json` | B | Annotated example plan |
 | `fix_pdf_metadata.py` | A | Title, lang, DisplayDocTitle, PDF/UA ID, Tabs for auto-tagged output |
 | `strip_cidset.py` | A | Remove incomplete `/CIDSet` (7.21.4.2) |
 | `apply_alt_text.py` | A | Write `alts.json` onto `/Figure` elements in document order |
 | `fix_shared_form_xobjects.py` | A | Fix 7.20.2 (shared Form XObject with MCIDs) |
-| `normalize_struct_order.py` | both (last step) | Make simple upload scanners agree with the tree: flatten the RoleMap to standard tag names, renumber elements into reading order, PDF ≥ 1.7. Built into `fix_tagged_pdf.py` |
-| `verify_remediation.py` | both | Pixel-diff renders, find orphaned MCIDs, emulate a Drupal-style upload scanner, print heading/figure summary |
+| `normalize_struct_order.py` | both (last step) | Make simple upload scanners agree with the tree: flatten the RoleMap to standard tag names, renumber elements into reading order, PDF ≥ 1.7, `/Tabs /S` on every page. Built into `fix_tagged_pdf.py` |
+| `verify_remediation.py` | both | Pixel-diff renders, find orphaned MCIDs, emulate a Drupal-style upload scanner and the Acrobat accessibility checker, print heading/figure summary |
 
 ## Install the tools
 
@@ -288,6 +300,8 @@ Parallelizing by PDF is the sweet spot: each subagent focuses on one document's 
 
 The script walks the structure tree in document order, matching `fig-001.png` → first `/Figure`, `fig-002.png` → second `/Figure`, etc., and writes the `/Alt` attribute.
 
+**Check for repeated alt.** The auto-tagger often makes one `/Figure` per page region, and the crops for that region fall back to the same full-page render. A vision model then describes the whole region on every figure, and logos end up with a photo's description. Before applying, list each distinct alt string with its count. Any string used on more than one figure needs a look: write one alt per distinct image, and artifact the duplicates.
+
 **Path B:** put alt text in the plan's `alt` key, keyed by structure path, and list decorative figures under `artifact`. Don't use `apply_alt_text.py` there. Its by-position matching breaks once some figures become artifacts.
 
 ### 8 — Fix shared Form XObject MCID failures (if present)
@@ -306,11 +320,18 @@ Only run this if the scan after step 7 shows 7.20.2 failures. If the PDF doesn't
 
 **Side effect to document:** this removes structural tagging from the repeating page header. Screen readers will no longer announce "Impact Report 2025" on every page. For a repeating page header, this is correct behavior — but if the author wants that header announced, they should re-author it in the design tool so each page gets its own tag (not a shared Form XObject).
 
-### 9 — Final validation
+### 9 — Bookmarks and normalization, then final validation
+
+Path A output never goes through `fix_tagged_pdf.py`, so add its always-on finishing steps explicitly. `add_bookmarks.py` builds bookmarks from the heading tree (Acrobat requires them over 20 pages). `normalize_struct_order.py` sets `/Tabs /S` on every page, flattens the RoleMap and renumbers elements for CMS scanners.
 
 ```bash
+.venv/bin/python3 scripts/add_bookmarks.py input_a11y.pdf input_bm.pdf
+.venv/bin/python3 scripts/normalize_struct_order.py input_bm.pdf remediated_pdfs/with-alt/input_a11y.pdf
 verapdf --flavour ua1 --format text remediated_pdfs/with-alt/*.pdf
+.venv/bin/python3 scripts/render_reading_order.py remediated_pdfs/with-alt/input_a11y.pdf reading-order/
 ```
+
+Look at every page `render_reading_order.py` writes. Auto-tagged reading order is inferred from layout, and it's often wrong for grids, sidebars and pull quotes. If it is, the fix belongs in Path B, which needs a tagged source; Path A has no plan to edit.
 
 Target output:
 
@@ -324,7 +345,7 @@ Then check what veraPDF can't:
 .venv/bin/python3 scripts/verify_remediation.py input.pdf remediated_pdfs/with-alt/input_a11y.pdf
 ```
 
-The script exits non-zero if any page renders differently from the original, or if any marked content (MCID) is no longer reachable from the structure tree. Content in either state is invisible to screen readers, and veraPDF can still pass. It also prints the heading sequence (flagging skipped levels) and every figure's alt text, for review by eye.
+The script exits non-zero if any page renders differently from the original, or if any marked content (MCID) is no longer reachable from the structure tree. Content in either state is invisible to screen readers, and veraPDF can still pass. It also exits non-zero if the upload-scanner or Acrobat-checker emulation fails. Finally, it prints the heading sequence (flagging skipped levels) and every figure's alt text, for review by eye.
 
 If any rules still fail, read the JSON report and consult the rule reference below.
 
@@ -348,11 +369,50 @@ If any rules still fail, read the JSON report and consult the rule reference bel
 | 7.6 | Lists | `/L`, `/LI`, `/Lbl`, `/LBody` used correctly | A: step 2 (auto-tag) |
 | 7.17.3 | Fonts | All fonts embedded | source re-export |
 | 7.18.1 / 7.18.5 | Links | Each Link annotation needs `/Contents` (or an `/Alt` on the enclosing element) | `fix_tagged_pdf.py` (always on). Note: `fix_pdf_metadata.py` does **not** add these |
-| 7.18.3 | Annotations | Pages with annotations need `/Tabs /S` | step 3 (metadata) |
+| 7.18.3 | Annotations | Pages with annotations need `/Tabs /S`. Acrobat's checker wants it on **every** page, links or not | `normalize_struct_order.py` (always on) · step 3 (metadata) |
 | 7.20.2 | Form XObjects | Content incorporated into structure | step 8 (Form XObject fix) |
 | 7.21.4.2 | CIDSet | CID fonts: CIDSet lists all glyphs | step 4 (strip CIDSet) |
 
 Authoritative spec: ISO 14289-1:2014. Rule-by-rule plain-language guidance: PDF Association's Matterhorn Protocol (31 checkpoints, 136 failure conditions).
+
+## Human review of judgment calls
+
+Alt text, decorative-vs-informative and rewritten text are judgment calls, and a person has to make them. A list of strings in JSON is a poor way to review them. Give the reviewer the images:
+
+```bash
+.venv/bin/python scripts/review_alt_text.py fixed.pdf review/fixed.html \
+    --original input.pdf --plan plans/input.json
+```
+
+The sheet is one self-contained HTML file. It has three sections:
+- every Figure, cropped from the page, beside its alt text;
+- every `/ActualText` rewrite, beside the printed text it replaces;
+- every element the plan artifacted, cropped from the original.
+
+It flags repeated alt text, alt text over 300 characters and alt text that looks auto-generated. The buttons per section:
+- figures: OK, Change alt, Decorative;
+- decorative images: OK, Needs alt text;
+- decorative text: OK, Should be read aloud.
+
+Marks persist in the browser. "Export notes" downloads a JSON of everything flagged, with status, element ID, current alt and the reviewer's note. Apply it with `scripts/apply_review.py plan.json review.json original.pdf` (`--dry-run` first). It matches each item to its plan path by alt text, using the page to break ties when the same portrait appears twice. It reports anything it can't place, and it does this per status: `decorative` → add the path to `artifact` and drop it from `alt` and `set_children`; `change` → new `alt` text; `needs_alt` → remove the path from `artifact`, add `alt`, and place the element in `set_children`. Then rebuild, re-verify, and regenerate the sheet for a final look. Map an exported figure to its plan path by its current alt string, which is unique in practice; the element ID identifies it in the built file.
+
+**The decorative rule is the same as HTML's, but the mechanism differs.** WCAG 1.1.1 applies to both: an image is decorative if removing it loses no information. That includes images that only repeat adjacent text, such as a headshot next to the printed name, or a product screenshot the body text describes. In HTML that's `alt=""`. **In a PDF it must be an Artifact.** A `/Figure` with empty `/Alt` fails PDF/UA, so "decorative" always means `artifact`. A useful test when a reviewer leans broad: would a sighted reader learn a fact the text doesn't state? In the Impact Report review, the reviewer marked 17 of 30 figures decorative, which is reasonable. Two photos showing the Governor taking part in programs the text described without mentioning him were kept as informative. Ask the reviewer to name people unambiguously ("Kayla Edwards (seated center)"). Don't identify people from their faces yourself.
+
+## When an accessibility audit comes back
+
+Human auditors (e.g. a state IT accessibility office) usually work in Adobe Acrobat Pro. They run its Accessibility Checker and then review by hand, and they report findings in the checker's own terms. Those terms don't match veraPDF's rule numbers, and a file can pass veraPDF and still fail every one of them.
+
+**First, confirm you're fixing the file that was audited.** Download the published copy and compare its hash with your local final version (`sha256sum`). If they differ, find out which one is live before you change anything.
+
+| Auditor's finding | What Acrobat checks | Check locally | Fix |
+|---|---|---|---|
+| **Tab order** | Every page has `/Tabs /S` (tab order = structure order), **including pages with no links**. In practice an auditor also reports tab order whenever the reading order is wrong, because Tab follows the structure | `verify_remediation.py` (Acrobat emulation); `render_reading_order.py` shows links as T1, T2… | `normalize_struct_order.py` sets it on every page (always on in `fix_tagged_pdf.py`). For the manual part, fix reading order |
+| **Bookmarks** | A document over 20 pages has a bookmark outline | `verify_remediation.py` | `add_bookmarks.py` builds bookmarks from the H1/H2 tree (always on in `fix_tagged_pdf.py`). If the heading tree is right, the bookmarks are right |
+| **Alternate text** | Five rules: every Figure has alt; no alt inside an element that already has alt (*Nested*); alt is on an element that has content (*Associated with content*); no alt on an element that contains a link (*Hides annotation*); Formula etc. have alt (*Other elements*). By hand, the auditor also reads the alt for accuracy | `verify_remediation.py` checks the five rules. Its figure summary lists every alt string: look for the same text repeated across different images | Path B `alt` / `artifact`. Remove `/Alt` from Link elements. Write one alt per distinct image |
+| **Logical reading order** | Always a *manual* check in Acrobat. The auditor steps through the Reading Order / Order panel or a screen reader | `render_reading_order.py`: look at every page | Path B `set_children` |
+| Tables / Lists / Headings | TR/TH/TD nesting, header cells, regular rows; LI inside L; heading nesting | `verify_remediation.py` | `tables`, `layout_tables`, `retag` |
+
+Tell the user that the automated checks can't certify reading order or alt quality. Those still need a person, ideally with a screen reader. If the auditor flags something you can't reproduce, ask which tool and which page they used.
 
 ## Lessons from real runs
 
@@ -390,6 +450,18 @@ Authoritative spec: ISO 14289-1:2014. Rule-by-rule plain-language guidance: PDF 
 - **Map MCIDs to text with pdfminer.** `pdf2txt.py -t tag file.pdf` emits every marked-content sequence with its MCID. Through the API, pass a `BytesIO` with `codec="utf-8"`, because the tag writer emits bytes.
 - **Content-stream edits must be render-neutral.** Every structural fix here (retag, reorder, artifact wrapping) should leave the renders unchanged, apart from anti-aliasing noise. Measured noise was at most 11/255 on 2 pixels, while a deleted 0.25 pt header rule changed 766 pixels by up to 170. `verify_remediation.py` fails a page if any pixel differs by more than 32/255, or if more than 20 pixels differ by more than 8/255. A failure means a paint operator was dropped or reordered.
 - **Verify PDF/UA, test with a real screen reader.** The validator confirms every `/Figure` has `/Alt` but not that the `/Alt` says anything useful. NVDA (Windows) or VoiceOver (macOS) sanity-check in <5 minutes.
+- **Auto-tagged (Path A) output of a tagged InDesign export failed a state audit, after passing veraPDF.** The audit flagged an Impact Report and a 33-page benchmark report for reading order, tab order, alternate text and bookmarks. Re-auto-tagging had produced:
+  - a team grid read column by column, with a pull quote read before the letter it quotes;
+  - 29–46 H1s, and section titles tagged as paragraphs while the sentence under them was the heading;
+  - region-level alt text: all eight headshots carried the same "eight-person team" alt, and five partner logos were each described as a photo of the Governor;
+  - `/Alt` on every Link element, which Acrobat reports as *Hides annotation*, because alt replaces the element's content, link included.
+
+  Re-doing both reports as Path B repairs of the InDesign tree fixed all of it. Use Path A only for untagged PDFs, and even then review reading order with `render_reading_order.py` and look for repeated alt strings.
+- **Acrobat's checker fails Tab order on any page without `/Tabs /S`, even when the page has no links.** A gallery walk with no links at all was flagged for it. PDF/UA only requires `/Tabs` on pages with annotations, so veraPDF passed. Set it everywhere.
+- **Look at reading order; don't read it.** An outline listing can't show that a sidebar comes before the main column, or that a grid reads down instead of across. `render_reading_order.py` draws the order on the page. It's the local equivalent of the auditor's Order panel, and it caught every ordering problem the audit implied.
+- **Don't wrap a Form XObject that contains its own MCIDs as an artifact.** In an InDesign export, a page-level `Do` can draw a Form XObject whose content carries tagged text (here, the cover subtitle). Wrapping that `Do` in `/Artifact` puts tagged content inside an artifact (7.1-2). `fix_tagged_pdf.py` now skips such forms; check for this in any content-stream wrapper you write.
+- **Some content has no structure element at all.** In the 33-page benchmark, 13 MCIDs (the Methodology card values) were marked content whose ParentTree slot was empty. They're neither tagged nor artifacts, so screen readers skip them, and veraPDF didn't flag them. `outline_struct.py` lists them as `UNOWNED CONTENT`, `verify_remediation.py` fails on them, and the plan's `adopt` key gives them an element.
+- **Artifact pull quotes that repeat the body.** A pull quote that repeats a sentence of the letter word for word gets read twice. The `artifact` key works on text elements too: it re-marks the element's whole subtree.
 
 ## HTML alternative pattern
 
@@ -413,6 +485,6 @@ This is strictly better than a tagged PDF for most readers (searchable, responsi
 4. **For untagged PDFs, recommend rebuilding from source first.** Retrofitting tags is slower and lower-quality than a clean re-export from InDesign / Word / LibreOffice with "Create Tagged PDF" on.
 5. **Never remove tags to make the validator pass.** Fix the tag, or re-mark the content as an artifact. Removing an element is only correct when its content is re-marked as `/Artifact` in the same edit (decorative figures, or empty wrappers left behind), so that no real content ends up untagged or orphaned.
 6. **Repair, don't replace, an existing tag tree.** If the PDF is tagged, use Path B.
-7. **A validator pass is necessary, not sufficient.** Before calling a PDF done, review the heading outline and reading order against the rendered pages, and confirm `verify_remediation.py` passes. That includes its upload-scanner emulation, if the PDF is going into a CMS that checks uploads.
+7. **A validator pass is necessary, not sufficient.** Before calling a PDF done, look at every page with `render_reading_order.py`, review the heading outline, and confirm `verify_remediation.py` passes. That includes its upload-scanner emulation if the PDF is going into a CMS that checks uploads, and its Acrobat-checker emulation if a human auditor will review it.
 8. **For repeating page headers/footers, Artifact is the right pattern.** PDF/UA treats this as decorative content that screen readers skip.
 9. **Prefer HTML alternatives for text-heavy public-facing documents.** Link PDF for print; link HTML for screen readers and the "read it online" case, which is most people.

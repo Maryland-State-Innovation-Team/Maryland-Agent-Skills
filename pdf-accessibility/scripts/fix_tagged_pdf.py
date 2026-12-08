@@ -34,11 +34,26 @@ Plan keys (all optional except title/lang)
                             of `parent`. Attaches run before every other key,
                             so existing paths don't shift and the attached
                             element's path is parent.<previous kid count>.
+  adopt      [{"parent": path, "page": N, "mcids": [M, ...], "tag": "/P"}, …]
+                            give marked content that has NO structure
+                            element (outline_struct.py lists it under
+                            "UNOWNED CONTENT") a new element owning those
+                            MCIDs, appended as the last kid of `parent`.
+                            Runs after attach; the new element's path is
+                            parent.<kid count after attaches>. One entry per
+                            element you want (e.g. one per card value).
+                            An attached or adopted element can be addressed
+                            by its new path in every other key, including
+                            artifact. attach takes one entry per detached
+                            subtree: a second MCID in the same subtree is an
+                            error ("already in the tree").
   link_labels {uri_prefix: "label"}
                             override the auto-derived Link /Contents when the
                             tagged link text is truncated or unhelpful
-  artifact   [path, ...]    decorative Figures: re-mark their content as
-                            /Artifact and drop the structure element
+  artifact   [path, ...]    decorative content: re-mark everything in the
+                            element's subtree as /Artifact and drop the
+                            element. Usually Figures, but also works for
+                            text, e.g. a pull quote that repeats the body.
   set_children {path: [path, ...]}
                             replace an element's structure kids with exactly
                             these elements, in this order (moves elements
@@ -50,11 +65,16 @@ Plan keys (all optional except title/lang)
                             convert first-row / first-column cells to TH with
                             /Scope Column / Row
   layout_tables [path, ...] Table/TR/TH/TD used for layout -> Div
+  bookmarks  {"levels": 2, "replace": false} | false
+                            bookmarks are generated from H1..H<levels> by
+                            default (add_bookmarks.py); existing ones are
+                            kept unless replace is true. false = none.
 
 Always-on fixes
 ---------------
   * /Lang, title in Info + XMP, DisplayDocTitle, pdfuaid:part=1
-  * /Tabs /S on every page with annotations
+  * /Tabs /S on every page, with or without annotations (Acrobat's checker
+    fails "Tab order" on any page without it)
   * /Contents on Link annotations (from link text, else the URI)
   * /Scope Column on any TH still lacking a Scope
   * untagged paint operators on page content -> /Artifact BMC … EMC
@@ -173,7 +193,20 @@ def artifact_mcids(page, mcids):
 def wrap_untagged(page):
     """Wrap every paint operator that sits outside any marked content in
     /Artifact BMC … EMC. Paths are wrapped from their first construction op
-    through the painting op; text-show and Do/sh ops are wrapped singly."""
+    through the painting op; text-show and Do/sh ops are wrapped singly.
+    A Do of a Form XObject that contains its own tagged (MCID) content is
+    left alone: wrapping it would put tagged content inside an Artifact
+    (PDF/UA rule 7.1-2)."""
+    xobjs = page.obj.get("/Resources", {}).get("/XObject", {})
+
+    def tagged_form(name):
+        x = xobjs.get(str(name))
+        if not (isinstance(x, pikepdf.Stream) and x.get("/Subtype") == "/Form"):
+            return False
+        try:
+            return b"/MCID" in x.read_bytes()
+        except Exception:
+            return True  # unreadable: don't risk hiding tagged content
     ops = pikepdf.parse_content_stream(page)
     new, depth, open_path, wrapped = [], 0, None, 0
     for operands, op in ops:
@@ -198,6 +231,9 @@ def wrap_untagged(page):
                 new.append(([], Operator("EMC")))
                 open_path = None
                 wrapped += 1
+                continue
+            if o == "Do" and operands and tagged_form(operands[0]):
+                new.append((operands, op))
                 continue
             if o in TEXT_SHOW or o in OTHER_PAINT:
                 new.append(([Name("/Artifact")], Operator("BMC")))
@@ -225,7 +261,7 @@ def main():
     top = st.K if is_se(st.K) else st.K[0]
 
     known = {"title", "lang", "retag", "alt", "actual_text", "artifact", "set_children",
-             "tables", "layout_tables", "link_labels", "attach"}
+             "tables", "layout_tables", "link_labels", "attach", "adopt", "bookmarks"}
     for key in plan:
         if key not in known and not key.startswith("_"):
             print(f"WARNING: unknown plan key {key!r} ignored (prefix comments with '_')",
@@ -263,6 +299,31 @@ def main():
         el.P = parent
         set_kids(parent, kids_list(parent) + [el])
 
+    # Adopt marked content that has no structure element at all (its
+    # ParentTree slot is null or past the end of the page's array). Each
+    # entry becomes a new /P owning those MCIDs, appended to `parent` after
+    # any attaches, so existing paths don't shift.
+    for a in plan.get("adopt", []):
+        parent = resolve(top, a["parent"])
+        page = pdf.pages[int(a["page"]) - 1]
+        mcids = [int(m) for m in a["mcids"]]
+        if "/StructParents" not in page.obj:
+            sys.exit(f"adopt: page {a['page']} has no /StructParents")
+        key = int(page.obj.StructParents)
+        arr = parent_tree.get(key)
+        if arr is None:
+            arr = pdf.make_indirect(Array())
+            parent_tree[key] = arr
+        el = pdf.make_indirect(Dictionary(Type=Name("/StructElem"), S=Name(a.get("tag", "/P")),
+                                          P=parent, Pg=page.obj, K=Array(mcids)))
+        for m in mcids:
+            while len(arr) <= m:
+                arr.append(None)
+            if is_se(arr[m]):
+                sys.exit(f"adopt: MCID {m} on page {a['page']} already has an element; use attach")
+            arr[m] = el
+        set_kids(parent, kids_list(parent) + [el])
+
     # Resolve every path against the original tree first.
     R = lambda p: resolve(top, p)
     retag = [(R(p), s) for p, s in plan.get("retag", {}).items()]
@@ -283,16 +344,25 @@ def main():
         n.ActualText = String(a)
 
     # Decorative figures -> artifacts.
+    # Works on any element, not just Figures: every MCID in its subtree
+    # (e.g. a pull quote whose text sits in nested Spans) is re-marked.
+    def subtree_mcids(n, pg, out):
+        pg = n.get("/Pg", pg)
+        for c in kids_list(n):
+            if is_se(c):
+                subtree_mcids(c, pg, out)
+            elif isinstance(c, Dictionary):
+                if c.get("/Type") == "/MCR":
+                    p = c.get("/Pg", pg)
+                    out.setdefault(p.objgen, (p, set()))[1].add(int(c.MCID))
+            elif pg is not None:
+                out.setdefault(pg.objgen, (pg, set()))[1].add(int(c))
+        return out
     for n in arts:
-        pg = n.get("/Pg")
-        mcids = [int(c) for c in kids_list(n) if not isinstance(c, Dictionary)]
-        mcids += [int(c.MCID) for c in kids_list(n)
-                  if isinstance(c, Dictionary) and c.get("/Type") == "/MCR"]
-        page = pikepdf.Page(pg)
-        artifact_mcids(page, set(mcids))
-        sp = pg.get("/StructParents")
-        if sp is not None:
-            arr = parent_tree.get(int(sp))
+        for pg, mcids in subtree_mcids(n, None, {}).values():
+            artifact_mcids(pikepdf.Page(pg), mcids)
+            sp = pg.get("/StructParents")
+            arr = parent_tree.get(int(sp)) if sp is not None else None
             for m in mcids:
                 if arr is not None and m < len(arr):
                     arr[m] = None
@@ -365,10 +435,10 @@ def main():
                 if isinstance(c, Dictionary) and c.get("/Type") == "/OBJR":
                     link_label[c.Obj.objgen] = label
     for page in pdf.pages:
+        page.obj.Tabs = Name("/S")
         annots = page.obj.get("/Annots")
         if annots is None:
             continue
-        page.obj.Tabs = Name("/S")
         for a in annots:
             if a.get("/Subtype") == "/Link" and not str(a.get("/Contents", "")).strip():
                 uri = str(a.get("/A", {}).get("/URI", ""))
@@ -399,9 +469,15 @@ def main():
         meta["pdfuaid:part"] = "1"
     pdf.Root.MarkInfo = Dictionary(Marked=True)
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    bm = plan.get("bookmarks", {})
+    if bm is not False:
+        from add_bookmarks import add_bookmarks
+        n = add_bookmarks(pdf, src, bm.get("levels", 2), bm.get("replace", False))
+        print(f"bookmarks: {n} added" if n else "bookmarks: existing outline kept")
+
     # Last: flatten RoleMap, renumber elements into reading order, PDF >= 1.7
     # (see normalize_struct_order.py for why naive scanners need this).
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from normalize_struct_order import normalize, save
     normalize(pdf)
     save(pdf, dst)

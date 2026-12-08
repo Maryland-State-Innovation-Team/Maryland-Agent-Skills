@@ -23,6 +23,9 @@ rendering:
      the more compatible choice).
   3. Raise the PDF header version to at least 1.7 (some scanners reject
      < 1.4 as "too old for accessibility features").
+  4. Set /Tabs /S (tab order = structure order) on every page. Acrobat's
+     checker fails "Tab order" on any page without it, even pages with no
+     links, which auditors then report as a tab-order failure.
 
 Usage: python3 normalize_struct_order.py <input.pdf> <output.pdf>
 
@@ -112,6 +115,8 @@ def normalize(pdf):
     elements = preorder(st)
     renamed = flatten_rolemap(pdf, st, elements)
     build_idtree(st, elements)
+    for page in pdf.pages:
+        page.obj.Tabs = Name("/S")
     return len(elements), renamed
 
 

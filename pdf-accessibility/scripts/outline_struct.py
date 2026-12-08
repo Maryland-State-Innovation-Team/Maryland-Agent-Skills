@@ -13,7 +13,9 @@ contains only those. ActualText, where present, replaces the content text.
 
 Ends with an "ORPHANED CONTENT" list when some marked content belongs to
 structure elements that are detached from the tree (screen readers never
-reach it); re-attach those with the fix_tagged_pdf.py plan's "attach" key.
+reach it); re-attach those with the fix_tagged_pdf.py plan's "attach" key. Then an
+"UNOWNED CONTENT" list for marked content that has no structure element at
+all (empty ParentTree slot); give it one with the plan's "adopt" key.
 
 Usage: python3 outline_struct.py <input.pdf> [--width 90]   (--width 0 = no truncation)
 Needs: pikepdf, pdfminer.six  (MCID → text via pdfminer's "tag" output)
@@ -139,6 +141,31 @@ def main():
               "screen readers skip it — re-attach with the plan's 'attach' key):")
         for pg, m, s_, t in orphans:
             print(f"  page {pg} MCID {m} {s_} | {t[:width]}")
+
+    # Marked content with no structure element at all: the page's content
+    # stream uses the MCID but its ParentTree slot is empty or missing.
+    unowned = []
+    for pi, page in enumerate(pdf.pages):
+        sp = page.obj.get("/StructParents")
+        arr = nt.get(int(sp)) if sp is not None else None
+        props = page.obj.get("/Resources", {}).get("/Properties", {})
+        for operands, op in pikepdf.parse_content_stream(page):
+            if str(op) != "BDC" or len(operands) != 2:
+                continue
+            d = operands[1]
+            if isinstance(d, pikepdf.Name):
+                d = props.get(str(d))
+            if not isinstance(d, pikepdf.Dictionary) or d.get("/MCID") is None:
+                continue
+            m = int(d.MCID)
+            if arr is None or m >= len(arr) or not is_se(arr[m]):
+                t = re.sub(r"\s+", " ", txt.get((pi, m), "")).strip()
+                unowned.append((pi + 1, m, t))
+    if unowned:
+        print("\nUNOWNED CONTENT (marked content with no structure element at all; "
+              "screen readers skip it — give it one with the plan's 'adopt' key):")
+        for pg, m, t in unowned:
+            print(f"  page {pg} MCID {m} | {t[:width]}")
 
 
 if __name__ == "__main__":

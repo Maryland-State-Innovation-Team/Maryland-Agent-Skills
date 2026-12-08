@@ -19,10 +19,17 @@ Checks
    headings read in *object-number order* with raw tag names must exist,
    start at H1, and never skip a level (no heading-like custom names such
    as /H5_Overline). Stricter than pdfa11y on purpose.
-4. Outline summary. Prints the heading sequence (with skipped levels
+4. Acrobat-checker emulation: the Adobe Acrobat Pro accessibility-checker
+   rules that auditors cite by name. Tab order (/Tabs /S on every page),
+   Bookmarks (required over 20 pages), Alternate text (Figures, Nested,
+   Associated with content, Hides annotation, Other elements), Tables
+   (TR/TH/TD nesting, header cells, regular rows) and Lists (LI in L,
+   Lbl/LBody in LI). Acrobat's "Logical Reading Order" is a manual check
+   there too: review it with render_reading_order.py.
+5. Outline summary. Prints the heading sequence (with skipped levels
    flagged) and every Figure's /Alt so a human can eyeball both.
 
-Exit code 0 if checks 1–3 pass, 1 otherwise.
+Exit code 0 if checks 1–4 pass, 1 otherwise.
 Needs: pikepdf, Pillow, pdftocairo (poppler-utils).
 """
 import subprocess
@@ -47,6 +54,118 @@ def kids(n):
 
 def is_se(o):
     return isinstance(o, pikepdf.Dictionary) and "/S" in o
+
+
+def acrobat_checks(pdf, st):
+    """Emulate the Adobe Acrobat Pro accessibility checker rules that
+    auditors cite by name ("Tab order", "Bookmarks", "Alternate text", ...).
+    Returns failure messages. Logical Reading Order is manual in Acrobat
+    too; review it with render_reading_order.py."""
+    fails = []
+    # Tab order: Acrobat wants /Tabs /S on every page, links or not.
+    bad = [i for i, p in enumerate(pdf.pages, 1) if p.obj.get("/Tabs") != "/S"]
+    if bad:
+        fails.append(f"Tab order: {len(bad)} page(s) lack /Tabs /S (e.g. page {bad[0]})")
+    # Bookmarks: required when the document has more than 20 pages.
+    n_bm = 0
+    if "/Outlines" in pdf.Root:
+        with pdf.open_outline() as o:
+            n_bm = len(o.root)
+    if len(pdf.pages) > 20 and not n_bm:
+        fails.append(f"Bookmarks: {len(pdf.pages)} pages and no bookmarks")
+
+    rolemap = {str(k): str(v) for k, v in st.get("/RoleMap", {}).items()}
+
+    def std(n):
+        s, seen = str(n.S), set()
+        while s in rolemap and s not in seen:
+            seen.add(s)
+            s = rolemap[s]
+        return s
+
+    def has_content(n):
+        for c in kids(n):
+            if is_se(c):
+                if has_content(c):
+                    return True
+            elif not (isinstance(c, pikepdf.Dictionary) and c.get("/Type") == "/OBJR"):
+                return True  # MCID int or MCR
+        return False
+
+    def has_annot(n):
+        for c in kids(n):
+            if isinstance(c, pikepdf.Dictionary) and c.get("/Type") == "/OBJR":
+                return True
+            if is_se(c) and has_annot(c):
+                return True
+        return False
+
+    counts = {}
+
+    def note(rule, path):
+        counts.setdefault(rule, []).append(path)
+
+    def walk(n, path, parent_std, alt_above):
+        s = std(n)
+        alt = str(n.get("/Alt", "")).strip()
+        if s == "/Figure" and not alt and "/ActualText" not in n:
+            note("Figures alternate text: Figure without /Alt", path)
+        if s in ("/Formula",) and not alt:
+            note("Other elements alternate text: Formula without /Alt", path)
+        if alt:
+            if alt_above:
+                note("Nested alternate text: /Alt inside an element that already has /Alt", path)
+            if not has_content(n):
+                note("Associated with content: /Alt on an element with no content", path)
+            if has_annot(n):
+                note("Hides annotation: /Alt on an element containing a link/annotation "
+                     "(screen readers would skip the link)", path)
+        if s == "/LI" and parent_std != "/L":
+            note("Lists: LI not inside L", path)
+        if s in ("/Lbl", "/LBody") and parent_std != "/LI":
+            note("Lists: Lbl/LBody not inside LI", path)
+        if s == "/TR" and parent_std not in ("/Table", "/THead", "/TBody", "/TFoot"):
+            note("Tables: TR not inside Table/THead/TBody/TFoot", path)
+        if s in ("/TH", "/TD") and parent_std != "/TR":
+            note("Tables: TH/TD not inside TR", path)
+        if s == "/Table":
+            rows = []
+
+            def collect(t):
+                for c in kids(t):
+                    if is_se(c):
+                        if std(c) == "/TR":
+                            rows.append(c)
+                        elif std(c) in ("/THead", "/TBody", "/TFoot"):
+                            collect(c)
+            collect(n)
+            widths = set()
+            any_th = False
+            for r in rows:
+                w = 0
+                for c in kids(r):
+                    if is_se(c) and std(c) in ("/TH", "/TD"):
+                        any_th |= std(c) == "/TH"
+                        a = c.get("/A")
+                        w += int(a.get("/ColSpan", 1)) if isinstance(a, pikepdf.Dictionary) else 1
+                widths.add(w)
+            if not any_th:
+                note("Tables: table has no header cells (TH)", path)
+            if len(widths) > 1:
+                note(f"Tables: rows have different cell counts {sorted(widths)} (regularity)", path)
+        i = 0
+        for c in kids(n):
+            if is_se(c):
+                walk(c, f"{path}.{i}", s, alt_above or bool(alt))
+                i += 1
+
+    tops = [c for c in kids(st) if is_se(c)]
+    for i, t in enumerate(tops):
+        walk(t, str(i), None, False)
+    for rule, paths in counts.items():
+        more = f" (+{len(paths) - 3} more)" if len(paths) > 3 else ""
+        fails.append(f"{rule}: {', '.join(paths[:3])}{more}")
+    return fails
 
 
 def main():
@@ -182,7 +301,21 @@ def main():
         print(f"PASS upload-scanner emulation (tagged, titled, lang set, PDF {pdf.pdf_version}, "
               f"{len(levels)} headings in object order starting at H1, no skips)")
 
-    # 4. Outline summary (informational)
+    # 4. Acrobat-checker emulation (the rules auditors report by name)
+    acro = acrobat_checks(pdf, st)
+    if acro:
+        ok = False
+        for m in acro[:40]:
+            print(f"FAIL Acrobat-style: {m}")
+        if len(acro) > 40:
+            print(f"FAIL Acrobat-style: ... and {len(acro) - 40} more")
+    else:
+        print("PASS Acrobat-checker emulation (tab order, bookmarks, alternate text, "
+              "tables, lists)")
+    print("NOTE Acrobat always reports 'Logical Reading Order' as a manual check: "
+          "review it with render_reading_order.py")
+
+    # 5. Outline summary (informational)
     rolemap = {str(k): str(v) for k, v in st.get("/RoleMap", {}).items()}
     print("\nHeading sequence / figures (review by eye):")
     last = 0
